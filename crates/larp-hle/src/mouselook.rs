@@ -33,6 +33,19 @@ pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+// The camera-frame copy passed to this viewport call carries vertical FOV.
+// Based on LarpCity #3932 and Ghoses's VODKA #1443 adaptation.
+const VIEWPORT_CALL: usize = 0x04a2_4896;
+const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
+const FRAME_FOV: usize = 0x50;
+const SCOPE_FOV_START: f32 = 22.0;
+const SCOPE_FOV_FULL: f32 = 18.0;
+const REFERENCE_FOV: f32 = 50.0;
+const FOV_MAX_AGE_US: u64 = 100_000;
+static SCOPE_FOV_BITS: AtomicU32 = AtomicU32::new(0);
+static SCOPE_FOV_AT: AtomicU64 = AtomicU64::new(0);
+static SCOPE_AIMING: AtomicBool = AtomicBool::new(false);
+static SCOPE_PRECISION: AtomicBool = AtomicBool::new(false);
 /// The engine's millisecond clock (u32), as `look_pull` reads it.
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -237,6 +250,18 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
+            if std::env::var("VODKA_SCOPE_PRECISION").as_deref() == Ok("1") {
+                // SAFETY: install_for checks BUILD and redirect_call verifies the call target.
+                match unsafe {
+                    callhook::redirect_call(base + VIEWPORT_CALL, base + VIEWPORT_FROM_FRAME, observe_viewport_frame)
+                } {
+                    Ok(()) => {
+                        SCOPE_PRECISION.store(true, Ordering::Release);
+                        tracing::info!("mouse aiming: optical scope precision enabled");
+                    }
+                    Err(error) => tracing::warn!(%error, "mouse aiming: scope FOV unavailable"),
+                }
+            }
             start_raw_input_thread();
             // SAFETY: as this function.
             if menus {
@@ -248,6 +273,48 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
+}
+
+/// Reports on-foot aim while mouse input is routed to the native camera.
+pub(crate) fn set_scope_aiming(aiming: bool) {
+    if SCOPE_PRECISION.load(Ordering::Relaxed) {
+        SCOPE_AIMING.store(aiming, Ordering::Relaxed);
+    }
+}
+
+/// Returns the screen-centre scale for an optical scope. Blend across the
+/// zoom transition so crossing the FOV threshold does not snap the aim speed.
+fn scope_scale(fov: f32) -> Option<f32> {
+    if !(1.0..SCOPE_FOV_START).contains(&fov) {
+        return None;
+    }
+    let half_tan = |degrees: f32| (degrees.to_radians() * 0.5).tan();
+    let ratio = (half_tan(fov) / half_tan(REFERENCE_FOV)).clamp(0.02, 1.0);
+    let weight = ((SCOPE_FOV_START - fov) / (SCOPE_FOV_START - SCOPE_FOV_FULL)).clamp(0.0, 1.0);
+    Some(1.0 + (ratio - 1.0) * weight)
+}
+
+fn current_scope_scale() -> Option<f32> {
+    if !SCOPE_AIMING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let at = SCOPE_FOV_AT.load(Ordering::Acquire);
+    if at == 0 || now_us().saturating_sub(at) > FOV_MAX_AGE_US {
+        return None;
+    }
+    scope_scale(f32::from_bits(SCOPE_FOV_BITS.load(Ordering::Relaxed)))
+}
+
+unsafe extern "C" fn observe_viewport_frame(regs: *mut Regs) {
+    // SAFETY: the checked call on BUILD passes a live camera frame in RDX.
+    let frame = unsafe { (*regs).rdx };
+    if !ptr_ok(frame) {
+        SCOPE_FOV_AT.store(0, Ordering::Release);
+        return;
+    }
+    let fov = unsafe { ((frame as usize + FRAME_FOV) as *const f32).read_unaligned() };
+    SCOPE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+    SCOPE_FOV_AT.store(now_us().max(1), Ordering::Release);
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -312,7 +379,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let (mut sx, mut sy) = (zoom(0x30), zoom(0x34));
+    if let Some(scale) = current_scope_scale() {
+        // Keep any stronger slowdown already applied by the title.
+        sx = sx.min(scale);
+        sy = sy.min(scale);
+    }
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);
@@ -1837,6 +1909,16 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scope_scale_slows_narrower_zoom_without_affecting_wide_views() {
+        let wide = super::scope_scale(18.0).unwrap();
+        let narrow = super::scope_scale(8.0).unwrap();
+        assert!(0.0 < narrow && narrow < wide && wide < 1.0);
+        assert!(super::scope_scale(21.0).unwrap() > wide);
+        assert_eq!(super::scope_scale(22.0), None);
+        assert_eq!(super::scope_scale(50.0), None);
+        assert_eq!(super::scope_scale(f32::NAN), None);
+    }
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
     #[test]

@@ -2446,7 +2446,10 @@ pub(super) struct Sample {
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
 /// the poll has them; `None` while off.
 pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
-    let b = load_bindings()?;
+    let Some(b) = load_bindings() else {
+        crate::mouselook::set_scope_aiming(false);
+        return None;
+    };
     let b = b.as_ref();
     let mut m = mouse();
     // SAFETY: plain Win32 queries.
@@ -2454,6 +2457,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+        crate::mouselook::set_scope_aiming(false);
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
@@ -2550,6 +2554,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let positional_stick = pos_mode != 0;
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
     let native = native_eligible && !positional_stick;
+    crate::mouselook::set_scope_aiming(
+        native && aiming && actual_seat == Seat::None && !true_cinematic,
+    );
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
         m.velocity = [0.0; 2];
